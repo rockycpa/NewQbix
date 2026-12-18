@@ -1770,6 +1770,21 @@ def mark_message_read(msg_id):
         save_data(data)
     return jsonify({'ok': True})
 
+@app.route('/admin/api/contact-messages/bulk-delete', methods=['POST'])
+@login_required
+def bulk_delete_contact_messages():
+    """Delete several contact messages in one read + one save, so the
+    dashboard's "Delete selected" can't race itself with N separate saves."""
+    ids = set((request.get_json(silent=True) or {}).get('ids') or [])
+    if not ids:
+        return jsonify({'ok': False, 'error': 'No messages selected.'}), 400
+    data = get_db()
+    before = len(data.get('contact_messages', []))
+    data['contact_messages'] = [m for m in data.get('contact_messages', []) if m.get('id') not in ids]
+    deleted = before - len(data['contact_messages'])
+    save_data(data)
+    return jsonify({'ok': True, 'deleted': deleted})
+
 @app.route('/admin/api/contact-messages/<msg_id>/delete', methods=['POST'])
 @login_required
 def delete_contact_message(msg_id):
