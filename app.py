@@ -2071,7 +2071,7 @@ def _auth_pause_guard():
     if request.endpoint in ('book_request_code', 'book_verify'):
         print(f'[AUTH] paused: refused {request.endpoint} ip={_client_ip()}', flush=True)
         return jsonify({'ok': False, 'error': 'Online booking sign-in is temporarily '
-                        'unavailable. Please call (478) 216-2876 to book.'})
+                        'unavailable. Please try again later.'})
     if request.endpoint == 'admin_login' and session.get('admin_authenticated'):
         return None   # already signed in: go on to the dashboard as usual
     if request.method == 'POST' or request.endpoint == 'admin_2fa':
