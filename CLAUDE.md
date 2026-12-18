@@ -305,6 +305,17 @@ Related: `markAgreementSigned` now also flips that member's Pending occupants to
 
 `contact_submit` silently drops spam (the sender still sees the normal thank-you) and logs `[CONTACT] dropped: <reason>` to Railway. In order: honeypot field `website` filled; missing/forged `_ft` token; submitted under 3 s after page load; empty name or message, or malformed email; phone not 10 digits. `_ft` is signed server-side in `GET /contact` with `serializer` (salt `contact-form`, so it depends on `SECRET_KEY` being set and shared by both gunicorn workers) and carries the page-load time; it replaced the old JS `Date.now()` `_t` field, which bots skipped by not sending it. A token older than 7 days gets a visible "form expired, please resend" message instead of a silent drop.
 
+## Login protection (Dec 2026)
+
+After repeated admin and booking codes were requested for the admin's cell overnight, `/admin/login`, `/admin/2fa`, `/book/request-code` and `/book/verify` were hardened. Counters live in table `qbix_auth_events (key, created_at)` (created in `init_db` and lazily by `_auth_event`), **not** in the `qbix_store` blob, so attack traffic never rewrites the main data. Checks fail open (log and allow) if the DB is unreachable.
+
+- **Code sends:** per phone and purpose, max `CODE_SENDS_PER_MINUTE` (1) and `CODE_SENDS_PER_HOUR` (5); per visitor IP, `CODE_SENDS_PER_IP_HOUR` (20) across admin + booking. Checked before the phone lookup, so a blocked request sends nothing and reveals nothing.
+- **Wrong codes:** `MAX_WRONG_CODES` (5) per code; then the code is dead and a new one must be requested. Codes compared with `secrets.compare_digest`.
+- **No admin-phone leak:** a non-admin phone on `/admin/login` gets the same redirect to the code page (session flag `admin_2fa_decoy`), no SMS, and no code is ever accepted.
+- **Visitor IP:** `_client_ip()` uses `X-Real-IP` (Railway's edge overwrites it; X-Forwarded-For can contain proxy hops).
+- **Log lines (Railway):** `[AUTH] admin code sent`, `[AUTH] admin LOGIN OK`, `[AUTH] admin wrong code #n`, `[AUTH] admin login attempt for non-admin phone`, `[AUTH] ... code request BLOCKED`, `[AUTH] book code sent`, `[AUTH] book sign-in OK`. Each includes the phone's last 4 digits and the IP.
+- `/book/verify` no longer calls `save_data` for unknown session ids.
+
 ## Pending / To-Do
 
 - **DMARC record:** Add TXT record `_dmarc.qbixcentre.com` → `v=DMARC1; p=none; rua=mailto:info@qbixcentre.com` in GoDaddy DNS (improves email deliverability).
