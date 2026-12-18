@@ -316,6 +316,10 @@ After repeated admin and booking codes were requested for the admin's cell overn
 - **Log lines (Railway):** `[AUTH] admin code sent`, `[AUTH] admin LOGIN OK`, `[AUTH] admin wrong code #n`, `[AUTH] admin login attempt for non-admin phone`, `[AUTH] ... code request BLOCKED`, `[AUTH] book code sent`, `[AUTH] book sign-in OK`. Each includes the phone's last 4 digits and the IP.
 - `/book/verify` no longer calls `save_data` for unknown session ids.
 
+## Emergency sign-in pause (Dec 2026)
+
+`AUTH_PAUSED` (a `before_request` guard above `/book/request-code`) blocks `/admin/login` POST, `/admin/2fa`, `/book/request-code` and `/book/verify`: no codes sent or accepted, refusals logged as `[AUTH] paused: ...`. Already signed-in sessions keep working. It is **on by default**; set Railway variable `AUTH_PAUSED=0` (or change the default in code) to turn sign-ins back on.
+
 ## Pending / To-Do
 
 - **DMARC record:** Add TXT record `_dmarc.qbixcentre.com` → `v=DMARC1; p=none; rua=mailto:info@qbixcentre.com` in GoDaddy DNS (improves email deliverability).

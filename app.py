@@ -2056,6 +2056,31 @@ def book_home():
         page_desc='Reserve the Qbix Centre conference room online. Members can book by the hour — 24/7 access, no hassle.',
         ga_id=GA_MEASUREMENT_ID)
 
+# ── Emergency pause for all sign-ins ────────────────────────────────────────
+# While AUTH_PAUSED is on, the admin login and booking sign-in accept nothing:
+# no SMS codes are sent and no codes are verified. Sessions that are already
+# signed in keep working. It is ON unless the Railway variable AUTH_PAUSED is
+# set to 0 (or this default is changed back in code).
+AUTH_PAUSED = os.environ.get('AUTH_PAUSED', '1').strip() != '0'
+_AUTH_PAUSED_ENDPOINTS = {'book_request_code', 'book_verify', 'admin_login', 'admin_2fa'}
+
+@app.before_request
+def _auth_pause_guard():
+    if not AUTH_PAUSED or request.endpoint not in _AUTH_PAUSED_ENDPOINTS:
+        return None
+    if request.endpoint in ('book_request_code', 'book_verify'):
+        print(f'[AUTH] paused: refused {request.endpoint} ip={_client_ip()}', flush=True)
+        return jsonify({'ok': False, 'error': 'Online booking sign-in is temporarily '
+                        'unavailable. Please call (478) 216-2876 to book.'})
+    if request.endpoint == 'admin_login' and session.get('admin_authenticated'):
+        return None   # already signed in: go on to the dashboard as usual
+    if request.method == 'POST' or request.endpoint == 'admin_2fa':
+        print(f'[AUTH] paused: refused {request.endpoint} {request.method} ip={_client_ip()}', flush=True)
+        session.pop('admin_2fa_sid', None); session.pop('admin_2fa_decoy', None)
+        return redirect(url_for('admin_login'))
+    flash('Admin sign-in is temporarily paused.', 'error')
+    return None
+
 @app.route('/book/request-code', methods=['POST'])
 def book_request_code():
     """Phone-number entry point. We look up the phone in OCCUPANTS only
