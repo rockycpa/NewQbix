@@ -1546,10 +1546,17 @@ def memberships():
                            mbr_heading  = pc.get('mbr-cs-heading') or 'Memberships',
                            mbr_body     = pc.get('mbr-cs-body') or '')
 
+CONTACT_FORM_SALT = 'contact-form'
+CONTACT_FORM_MIN_SECONDS = 3
+CONTACT_FORM_MAX_AGE = 7 * 24 * 3600  # a tab left open up to a week still works
+
 @app.route('/contact')
 def contact():
     track_pageview('/contact')
+    # Signed, server-side timestamp for the spam time check (see contact_submit).
+    form_token = serializer.dumps('contact', salt=CONTACT_FORM_SALT)
     return render_template('public/contact.html', **get_site_settings('contact'),
+                           form_token=form_token,
                            canonical_url=APP_URL+'/contact', ga_id=GA_MEASUREMENT_ID)
 
 @app.route('/privacy')
@@ -1568,27 +1575,52 @@ def sms_optin():
     track_pageview('/sms-optin')
     return render_template('public/sms_optin.html', ga_id=GA_MEASUREMENT_ID)
 
+def _contact_drop(reason):
+    """Silently discard a contact submission judged to be spam. The sender
+    sees the normal thank-you; the reason goes to the Railway log."""
+    print(f'[CONTACT] dropped: {reason} ip={request.headers.get("X-Forwarded-For", request.remote_addr)}', flush=True)
+    flash('Thank you! We will be in touch shortly.', 'success')
+    return redirect(url_for('contact'))
+
 @app.route('/contact', methods=['POST'])
 def contact_submit():
     # ── Spam guards ─────────────────────────────────────────────────────────
     # 1) Honeypot: the public form has a hidden "website" field that real
     #    visitors never see. If it's filled in, this is a bot — pretend the
     #    submission worked but drop it on the floor.
-    # 2) Time check: the form stamps a page-load time (ms) into "_t". If the
-    #    submission arrives sooner than ~3 seconds after page load, treat as
-    #    a bot. Real visitors take longer than that to type a message.
     if (request.form.get('website') or '').strip():
-        flash('Thank you! We will be in touch shortly.', 'success')
-        return redirect(url_for('contact'))
+        return _contact_drop('honeypot')
+
+    # 2) Time check: the GET /contact page embeds a token signed with
+    #    SECRET_KEY that carries the server's page-load time. A submission
+    #    with no token, a forged one, or one sent less than ~3 seconds after
+    #    the page loaded is a bot. Bots that POST straight to /contact without
+    #    loading the page have no token, so they are caught here too.
+    form_token = (request.form.get('_ft') or '').strip()
+    if not form_token:
+        return _contact_drop('no form token')
     try:
-        _t = int(request.form.get('_t', '0') or 0)
-    except (TypeError, ValueError):
-        _t = 0
-    if _t > 0:
-        elapsed_ms = (datetime.now().timestamp() * 1000) - _t
-        if elapsed_ms < 3000:
-            flash('Thank you! We will be in touch shortly.', 'success')
-            return redirect(url_for('contact'))
+        _, signed_at = serializer.loads(form_token, salt=CONTACT_FORM_SALT,
+                                        max_age=CONTACT_FORM_MAX_AGE,
+                                        return_timestamp=True)
+    except SignatureExpired:
+        # Probably a real person who left the tab open for a long time.
+        flash('This form expired. Please send your message again.', 'error')
+        return redirect(url_for('contact'))
+    except BadSignature:
+        return _contact_drop('bad form token')
+    elapsed = (datetime.now(signed_at.tzinfo) - signed_at).total_seconds()
+    if elapsed < CONTACT_FORM_MIN_SECONDS:
+        return _contact_drop(f'too fast ({elapsed:.1f}s)')
+
+    # 2b) Required fields: the browser enforces these, so a submission
+    #     missing any of them did not come from the real form.
+    if not (request.form.get('name') or '').strip():
+        return _contact_drop('no name')
+    if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', (request.form.get('email') or '').strip()):
+        return _contact_drop('bad email')
+    if not (request.form.get('message') or '').strip():
+        return _contact_drop('no message')
 
     # 3) Phone format: optional field, but if the visitor enters anything in
     #    it, it must contain exactly 10 digits (US format). Bots often dump
@@ -1598,14 +1630,13 @@ def contact_submit():
     if phone_raw:
         phone_digits_only = re.sub(r'\D', '', phone_raw)
         if len(phone_digits_only) != 10:
-            flash('Thank you! We will be in touch shortly.', 'success')
-            return redirect(url_for('contact'))
+            return _contact_drop('bad phone')
 
-    name    = request.form.get('name', '')
-    email   = request.form.get('email', '')
-    phone   = request.form.get('phone', '')
-    subject = request.form.get('subject', '')
-    message = request.form.get('message', '')
+    name    = request.form.get('name', '').strip()
+    email   = request.form.get('email', '').strip()
+    phone   = request.form.get('phone', '').strip()
+    subject = request.form.get('subject', '').strip()
+    message = request.form.get('message', '').strip()
 
     # Store message in database
     data = get_db()

@@ -17,15 +17,15 @@
         <form method="POST" action="/contact">
           {# Spam protection. The "website" field is a honeypot — visually
              hidden and not focusable, so real visitors never fill it. Bots
-             that fill every field they see get caught here. The "_t" field
-             is a page-load timestamp (ms); the server rejects submissions
-             that arrive too quickly to be a real human typing. #}
+             that fill every field they see get caught here. The "_ft" field
+             is a server-signed page-load token; the server rejects
+             submissions without it or that arrive too quickly to be a real
+             human typing. #}
           <div aria-hidden="true" style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden">
             <label>Website (leave blank)</label>
             <input type="text" name="website" tabindex="-1" autocomplete="off">
           </div>
-          <input type="hidden" name="_t" id="contact-form-t" value="">
-          <script>document.getElementById('contact-form-t').value = Date.now();</script>
+          <input type="hidden" name="_ft" value="{{ form_token }}">
           <div class="form-group">
             <label>Your Name *</label>
             <input type="text" name="name" required placeholder="First and last name">
