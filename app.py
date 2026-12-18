@@ -794,6 +794,17 @@ def get_conn():
     """Get a PostgreSQL connection."""
     return psycopg2.connect(DATABASE_URL)
 
+# Login/code-request counters; see "Login protection" below generate_code().
+AUTH_EVENTS_DDL = """
+    CREATE TABLE IF NOT EXISTS qbix_auth_events (
+        id         SERIAL PRIMARY KEY,
+        key        VARCHAR(200) NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS qbix_auth_events_key_time
+        ON qbix_auth_events (key, created_at);
+"""
+
 def init_db():
     """Create the data table if it doesn't exist and seed with DEFAULT_DATA."""
     with get_conn() as conn:
@@ -815,6 +826,9 @@ def init_db():
                     user_agent VARCHAR(500)
                 )
             """)
+            # Login/code-request counters (rate limits, wrong-code caps). Kept
+            # out of qbix_store so attack traffic never rewrites the main blob.
+            cur.execute(AUTH_EVENTS_DDL)
             # Check if data exists
             cur.execute("SELECT COUNT(*) FROM qbix_store WHERE id = 1")
             count = cur.fetchone()[0]
@@ -1241,6 +1255,93 @@ def login_required(f):
 
 def generate_code():
     return str(secrets.randbelow(900000) + 100000)  # 6-digit
+
+
+# ── Login protection: rate limits, wrong-code caps, audit log ───────────────
+# Every SMS code request and every wrong code is recorded as a row in
+# qbix_auth_events (key, created_at). Limits are checked with one atomic
+# INSERT + COUNT, so they hold across both gunicorn workers. If the database
+# is unreachable the checks fail open (log and allow) rather than locking
+# everyone out.
+CODE_SENDS_PER_MINUTE   = 1    # per phone, per purpose (admin / book)
+CODE_SENDS_PER_HOUR     = 5    # per phone, per purpose
+CODE_SENDS_PER_IP_HOUR  = 20   # per visitor IP, admin + booking combined (backstop;
+                               # the per-phone limits are the main control)
+MAX_WRONG_CODES         = 5    # wrong guesses allowed per code
+_auth_table_ready = False
+
+def _client_ip():
+    """Visitor IP. Railway's edge overwrites X-Real-IP with the client's
+    address on every request (caller-supplied copies are replaced), and
+    Railway recommends it for rate limiting. X-Forwarded-For can include
+    proxy hops, so it is not used."""
+    return (request.headers.get('X-Real-IP') or request.remote_addr or '').strip()[:64]
+
+def _auth_event(key, window_seconds):
+    """Record one event for `key` and return how many events `key` now has
+    within the last `window_seconds` (including this one). Returns 0 if the
+    database is unavailable (fail open)."""
+    global _auth_table_ready
+    if not DATABASE_URL:
+        return 0
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                if not _auth_table_ready:
+                    cur.execute(AUTH_EVENTS_DDL)
+                    _auth_table_ready = True
+                cur.execute("INSERT INTO qbix_auth_events (key) VALUES (%s)", (key[:200],))
+                cur.execute(
+                    "SELECT COUNT(*) FROM qbix_auth_events "
+                    "WHERE key = %s AND created_at > NOW() - make_interval(secs => %s)",
+                    (key[:200], window_seconds))
+                n = cur.fetchone()[0]
+                if secrets.randbelow(50) == 0:   # occasional cleanup
+                    cur.execute("DELETE FROM qbix_auth_events "
+                                "WHERE created_at < NOW() - INTERVAL '2 days'")
+            conn.commit()
+        return n
+    except Exception as e:
+        print(f'[AUTH] rate-limit store error (allowing): {e}', flush=True)
+        return 0
+
+def _auth_count(key, window_seconds):
+    """Count events for `key` in the window without recording one."""
+    if not DATABASE_URL:
+        return 0
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) FROM qbix_auth_events "
+                    "WHERE key = %s AND created_at > NOW() - make_interval(secs => %s)",
+                    (key[:200], window_seconds))
+                return cur.fetchone()[0]
+    except Exception as e:
+        print(f'[AUTH] rate-limit store error (allowing): {e}', flush=True)
+        return 0
+
+def _code_send_blocked(purpose, phone):
+    """Count a code request for this phone + visitor IP and return True if
+    it is over any limit (in which case no SMS should be sent)."""
+    ip = _client_ip()
+    per_ip   = _auth_event(f'sms:ip:{ip}', 3600)
+    per_min  = _auth_event(f'sms:{purpose}:{phone}:m', 60)
+    per_hour = _auth_event(f'sms:{purpose}:{phone}:h', 3600)
+    blocked = (per_min > CODE_SENDS_PER_MINUTE or per_hour > CODE_SENDS_PER_HOUR
+               or per_ip > CODE_SENDS_PER_IP_HOUR)
+    if blocked:
+        print(f'[AUTH] {purpose} code request BLOCKED phone=..{phone[-4:]} ip={ip} '
+              f'(minute={per_min} hour={per_hour} ip_hour={per_ip})', flush=True)
+    return blocked
+
+def _too_many_wrong_codes(sid):
+    return _auth_count(f'wrong:{sid}', 900) >= MAX_WRONG_CODES
+
+def _record_wrong_code(purpose, sid, phone):
+    n = _auth_event(f'wrong:{sid}', 900)
+    print(f'[AUTH] {purpose} wrong code #{n} phone=..{(phone or "")[-4:]} ip={_client_ip()}', flush=True)
+    return n
 
 
 # ── Template context ─────────────────────────────────────────────────────────
@@ -1947,10 +2048,16 @@ def book_request_code():
     in QBIX_HANDOFF.md). If found, we text a 6-digit code, stash a server-side
     pending entry, and return a session id. The client then POSTs that id +
     the code to /book/verify to receive a booking token."""
-    raw_phone = request.json.get('phone', '')
+    raw_phone = (request.get_json(silent=True) or {}).get('phone', '')
     phone     = _normalize_phone(raw_phone)
     if not phone:
         return jsonify({'ok': False, 'error': 'Please enter a valid 10-digit phone number.'})
+
+    # Rate limit before anything else, so repeated requests can neither
+    # trigger texts nor be used to probe which numbers are on file.
+    if _code_send_blocked('book', phone):
+        return jsonify({'ok': False, 'error': 'Too many code requests. '
+                        'Please wait a few minutes and try again.'})
 
     data     = get_db()
     occupant = _member_by_phone(data, phone)
@@ -1988,22 +2095,34 @@ def book_request_code():
     save_data(data)
 
     send_sms(phone, f'Qbix Centre booking code: {code}. Expires in 10 minutes.')
+    print(f'[AUTH] book code sent phone=..{phone[-4:]} ip={_client_ip()}', flush=True)
     return jsonify({'ok': True, 'sid': sid, 'phoneTail': phone[-4:]})
 
 @app.route('/book/verify', methods=['POST'])
 def book_verify():
     # Accept either {sid, code} (new flow) or the legacy {token, code} payload
     # so older client builds during deploy don't 500.
-    sid  = request.json.get('sid') or request.json.get('token', '')
-    code = (request.json.get('code') or '').strip()
+    body = request.get_json(silent=True) or {}
+    sid  = body.get('sid') or body.get('token', '')
+    code = (body.get('code') or '').strip()
 
     data  = get_db()
     entry = _p2fa_get(data, sid)   # already filters out expired entries
-    if not entry:
-        _p2fa_del(data, sid); save_data(data)
+    # Unknown/expired sid: nothing to delete, and no save_data here, so
+    # junk requests can't make the app rewrite the main data blob.
+    if not entry or entry.get('purpose') != 'book':
         return jsonify({'ok': False, 'error': 'Invalid or expired session.'})
-    if entry['code'] != code:
+    if _too_many_wrong_codes(sid):
+        return jsonify({'ok': False, 'error': 'Too many incorrect codes. '
+                        'Please request a new code.'})
+    if not secrets.compare_digest(str(entry['code']), code):
+        n = _record_wrong_code('book', sid, entry.get('phone'))
+        if n >= MAX_WRONG_CODES:
+            return jsonify({'ok': False, 'error': 'Too many incorrect codes. '
+                            'Please request a new code.'})
         return jsonify({'ok': False, 'error': 'Incorrect code.'})
+    print(f'[AUTH] book sign-in OK name={entry.get("name","")!r} '
+          f'phone=..{(entry.get("phone") or "")[-4:]} ip={_client_ip()}', flush=True)
 
     # Issue booking session token. Carry parentMember so /book/slots etc. can
     # roll hours up to the right member account without re-deriving from the
@@ -2553,12 +2672,22 @@ def admin_login():
             flash('Please enter a valid 10-digit phone number.', 'error')
             return render_template('admin/login.html')
 
+        if _code_send_blocked('admin', phone):
+            flash('Too many code requests. Please wait a few minutes and try again.', 'error')
+            return render_template('admin/login.html')
+
         data = get_db()
         user = _user_by_phone(data, phone)
         if not user:
-            # Vague error on purpose — don't leak which phones are admin users.
-            flash('That phone number is not authorized for admin access.', 'error')
-            return render_template('admin/login.html')
+            # Respond exactly as for a real admin (go to the code page), so
+            # the login page can't be used to find out which phones are
+            # admins. No code is sent and no code will ever be accepted.
+            print(f'[AUTH] admin login attempt for non-admin phone=..{phone[-4:]} '
+                  f'ip={_client_ip()}', flush=True)
+            session['admin_2fa_sid']   = 'decoy-' + secrets.token_urlsafe(16)
+            session['admin_2fa_tail']  = phone[-4:]
+            session['admin_2fa_decoy'] = True
+            return redirect(url_for('admin_2fa'))
 
         # Send a 6-digit SMS code, stash a server-side pending entry, and
         # remember the sid + display tail in the Flask session so /admin/2fa
@@ -2576,32 +2705,66 @@ def admin_login():
         save_data(data)
         session['admin_2fa_sid']  = sid
         session['admin_2fa_tail'] = phone[-4:]    # for "code sent to ###-####" UX
+        session.pop('admin_2fa_decoy', None)
 
         send_sms(phone, f'Qbix Centre admin login code: {code}. Expires in 10 minutes.')
+        print(f'[AUTH] admin code sent user={user.get("name","")!r} phone=..{phone[-4:]} '
+              f'ip={_client_ip()}', flush=True)
         return redirect(url_for('admin_2fa'))
 
     return render_template('admin/login.html')
 
 @app.route('/admin/2fa', methods=['GET', 'POST'])
 def admin_2fa():
-    sid  = session.get('admin_2fa_sid')
-    data = get_db()
-    if not sid or not _p2fa_get(data, sid):
+    sid   = session.get('admin_2fa_sid')
+    tail  = session.get('admin_2fa_tail', '')
+    decoy = bool(session.get('admin_2fa_decoy'))
+    if not sid:
         return redirect(url_for('admin_login'))
 
-    tail = session.get('admin_2fa_tail', '')
+    if decoy:
+        # Non-admin phone: show the same page and the same errors as a real
+        # attempt, but never accept a code.
+        if request.method == 'POST':
+            n = _record_wrong_code('admin-decoy', sid, '')
+            if n >= MAX_WRONG_CODES:
+                session.pop('admin_2fa_sid', None); session.pop('admin_2fa_decoy', None)
+                flash('Too many incorrect codes. Please log in again to get a new code.', 'error')
+                return redirect(url_for('admin_login'))
+            flash('Incorrect code. Please try again.', 'error')
+        return render_template('admin/2fa.html', phone_tail=tail)
+
+    data = get_db()
+    if not _p2fa_get(data, sid):
+        return redirect(url_for('admin_login'))
 
     if request.method == 'POST':
         code  = request.form.get('code', '').strip()
         entry = _p2fa_get(data, sid)   # already filters expired
 
-        if not entry:
+        if not entry or entry.get('purpose') != 'admin':
             flash('Code expired. Please log in again.', 'error')
             return redirect(url_for('admin_login'))
 
-        if entry['code'] != code:
+        if _too_many_wrong_codes(sid):
+            session.pop('admin_2fa_sid', None)
+            flash('Too many incorrect codes. Please log in again to get a new code.', 'error')
+            return redirect(url_for('admin_login'))
+
+        if not secrets.compare_digest(str(entry['code']), code):
+            n = _record_wrong_code('admin', sid, entry.get('phone'))
+            if n >= MAX_WRONG_CODES:
+                # Kill this code outright; a new one must be requested
+                # (and code requests are rate limited).
+                _p2fa_del(data, sid); save_data(data)
+                session.pop('admin_2fa_sid', None)
+                flash('Too many incorrect codes. Please log in again to get a new code.', 'error')
+                return redirect(url_for('admin_login'))
             flash('Incorrect code. Please try again.', 'error')
             return render_template('admin/2fa.html', phone_tail=tail)
+
+        print(f'[AUTH] admin LOGIN OK user={entry.get("name","")!r} '
+              f'phone=..{(entry.get("phone") or "")[-4:]} ip={_client_ip()}', flush=True)
 
         # Success — fully authenticated. Stash who logged in for audit/UX.
         _p2fa_del(data, sid); save_data(data)
