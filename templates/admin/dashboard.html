@@ -592,6 +592,13 @@ function closeMo(e,id){if(!e||e.target===document.getElementById(id))document.ge
       </div>
       <button onclick="loadContactMessages(true)" style="background:var(--sur2);border:1px solid var(--bdr);border-radius:6px;color:var(--txt2);padding:4px 10px;font-size:13px;cursor:pointer;line-height:1" title="Refresh">&#8635;</button>
     </div>
+    <div id="contact-bulk-bar" style="display:none;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;padding:8px 12px;background:var(--sur2);border:1px solid var(--bdr);border-radius:8px">
+      <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--txt2);cursor:pointer;user-select:none">
+        <input type="checkbox" id="contact-select-all" onchange="toggleAllContactMsgs(this.checked)" style="width:16px;height:16px;cursor:pointer;accent-color:var(--acc)">
+        Select all
+      </label>
+      <button id="contact-bulk-delete-btn" onclick="deleteSelectedContactMsgs()" disabled style="background:transparent;border:1px solid var(--red);border-radius:6px;color:var(--red);font-family:'IBM Plex Sans',sans-serif;font-size:12px;padding:5px 12px;cursor:pointer;opacity:.45">Delete selected</button>
+    </div>
     <div id="contact-messages-list">
       <div style="color:var(--txt3);font-size:13px;padding:8px 0">Loading...</div>
     </div>
@@ -5471,6 +5478,7 @@ let _mktSlices = []; // [{label, count, members:[]}] for drilldown
 // ═══════════════════════════════════════════════════════
 
 let _contactMessages = [];
+let _contactSel = new Set();   // ids of messages ticked for bulk delete
 
 async function loadContactMessages(force){
   try{
@@ -5499,8 +5507,12 @@ function updateContactBadge(){
 function renderContactMessages(){
   const el = document.getElementById('contact-messages-list');
   if(!el) return;
+  // Drop selections for messages that no longer exist.
+  const ids = new Set(_contactMessages.map(m => m.id));
+  _contactSel.forEach(id => { if(!ids.has(id)) _contactSel.delete(id); });
   if(!_contactMessages.length){
     el.innerHTML = '<div style="color:var(--txt3);font-size:13px;padding:8px 0;font-style:italic">No messages yet.</div>';
+    updateContactBulkBar();
     return;
   }
   el.innerHTML = _contactMessages.map(m => {
@@ -5512,6 +5524,7 @@ function renderContactMessages(){
     return `<div id="cmsg-${m.id}" style="border:1px solid ${isUnread?'var(--acc)':'var(--bdr)'};border-radius:9px;padding:14px 16px;margin-bottom:10px;background:${isUnread?'rgba(212,168,67,.06)':'var(--sur2)'};transition:all .3s">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <input type="checkbox" class="cmsg-check" ${_contactSel.has(m.id)?'checked':''} onchange="toggleContactMsg('${m.id}', this.checked)" title="Select for bulk delete" style="width:16px;height:16px;cursor:pointer;accent-color:var(--acc);margin:0">
           <span style="font-weight:700;font-size:15px;color:var(--txt)">${esc(m.name||'Unknown')}</span>
           ${isUnread ? '<span style="background:var(--acc);color:#1a0e00;border-radius:8px;font-size:10px;font-weight:700;padding:2px 7px;text-transform:uppercase;letter-spacing:.05em">New</span>' : ''}
           ${m.phone ? `<a href="tel:${m.phone.replace(/\D/g,'')}" style="font-size:13px;color:var(--blue);text-decoration:none">📞 ${fmtPhone(m.phone)}</a>` : ''}
@@ -5526,6 +5539,54 @@ function renderContactMessages(){
       <div style="font-size:14px;color:var(--txt);line-height:1.6;white-space:pre-wrap;background:var(--sur);border:1px solid var(--bdr);border-radius:7px;padding:10px 12px">${esc(m.message||'')}</div>
     </div>`;
   }).join('');
+  updateContactBulkBar();
+}
+
+function toggleContactMsg(id, on){
+  if(on) _contactSel.add(id); else _contactSel.delete(id);
+  updateContactBulkBar();
+}
+
+function toggleAllContactMsgs(on){
+  _contactSel = on ? new Set(_contactMessages.map(m => m.id)) : new Set();
+  document.querySelectorAll('#contact-messages-list .cmsg-check').forEach(cb => { cb.checked = on; });
+  updateContactBulkBar();
+}
+
+function updateContactBulkBar(){
+  const bar = document.getElementById('contact-bulk-bar');
+  if(!bar) return;
+  bar.style.display = _contactMessages.length ? 'flex' : 'none';
+  const n = _contactSel.size, total = _contactMessages.length;
+  const all = document.getElementById('contact-select-all');
+  if(all){ all.checked = total > 0 && n === total; all.indeterminate = n > 0 && n < total; }
+  const btn = document.getElementById('contact-bulk-delete-btn');
+  if(btn){
+    btn.disabled = n === 0;
+    btn.style.opacity = n ? '1' : '.45';
+    btn.style.cursor = n ? 'pointer' : 'default';
+    btn.textContent = n ? `Delete selected (${n})` : 'Delete selected';
+  }
+}
+
+async function deleteSelectedContactMsgs(){
+  const ids = [..._contactSel];
+  if(!ids.length) return;
+  if(!confirm(`Delete ${ids.length} message${ids.length===1?'':'s'}? This cannot be undone.`)) return;
+  try{
+    const r = await fetch('/admin/api/contact-messages/bulk-delete', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ids})
+    });
+    const d = await r.json();
+    if(!d.ok) throw new Error(d.error || 'Failed');
+    const gone = new Set(ids);
+    _contactMessages = _contactMessages.filter(x => !gone.has(x.id));
+    _contactSel = new Set();
+    renderContactMessages();
+    updateContactBadge();
+    toast(`${d.deleted} message${d.deleted===1?'':'s'} deleted`);
+  } catch(e){ toast('Could not delete: '+e.message,'var(--red)'); }
 }
 
 async function markContactRead(id){
@@ -7713,6 +7774,7 @@ function loadNlPhotos(post){
       <li>Gold border = unread message</li>
       <li>Click <strong>Mark Read</strong> once you've followed up — clears the badge count</li>
       <li>Click <strong>Delete</strong> to remove after you've handled it</li>
+      <li>To clear several at once, tick the box next to each name (or <strong>Select all</strong>) and click <strong>Delete selected</strong></li>
       <li>Phone numbers are tap-to-call links</li>
     </ul>
     <div class="help-tip"><strong>Note:</strong> SMS to your phone also fires on submission once Twilio toll-free verification is complete (~April 21–25). The inbox is your backup if you miss the text.</div>
