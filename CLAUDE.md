@@ -301,6 +301,10 @@ Related: `markAgreementSigned` now also flips that member's Pending occupants to
 
 `member.paymentMethod` is `'bank'` (default) or `'card'`, set on the member form, the New Member Setup wizard, or the agreement review screen (which passes `?payment=` to `/admin/api/generate-agreement/<id>` and saves it on the member). The sample agreement has a "Pays by credit card" checkbox. `CARD_FEE_PCT` (app.py and dashboard.html, currently 2.9) is the processing fee passed on to card payers. For card payers, `_render_agreement_html` adds the fee to the summary, rewords the body's "via auto-draft through Bill.com" sentence, and swaps the Auto-Draft page (with bank account/routing fields) for a Credit Card Payment Authorization page (BILL's example authorization with "bank accounts" changed to credit card(s); the amount is generic, i.e. all amounts due under the Membership Agreement plus the fee). Card numbers are never collected on paper; they are entered on the BILL site.
 
+## Contact form spam guards (Dec 2026)
+
+`contact_submit` silently drops spam (the sender still sees the normal thank-you) and logs `[CONTACT] dropped: <reason>` to Railway. In order: honeypot field `website` filled; missing/forged `_ft` token; submitted under 3 s after page load; empty name or message, or malformed email; phone not 10 digits. `_ft` is signed server-side in `GET /contact` with `serializer` (salt `contact-form`, so it depends on `SECRET_KEY` being set and shared by both gunicorn workers) and carries the page-load time; it replaced the old JS `Date.now()` `_t` field, which bots skipped by not sending it. A token older than 7 days gets a visible "form expired, please resend" message instead of a silent drop.
+
 ## Pending / To-Do
 
 - **DMARC record:** Add TXT record `_dmarc.qbixcentre.com` → `v=DMARC1; p=none; rua=mailto:info@qbixcentre.com` in GoDaddy DNS (improves email deliverability).
