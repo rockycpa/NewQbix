@@ -320,6 +320,10 @@ After repeated admin and booking codes were requested for the admin's cell overn
 
 `AUTH_PAUSED` (a `before_request` guard above `/book/request-code`) blocks `/admin/login` POST, `/admin/2fa`, `/book/request-code` and `/book/verify`: no codes sent or accepted, refusals logged as `[AUTH] paused: ...`. Already signed-in sessions keep working. It is **on by default**; set Railway variable `AUTH_PAUSED=0` (or change the default in code) to turn sign-ins back on.
 
+## Contact alerts pause (Dec 2026)
+
+`CONTACT_ALERTS_PAUSED` (near `CONTACT_FORM_SALT`): contact messages are still saved for the dashboard, but no admin SMS, admin email or submitter auto-reply is sent; logged as `[CONTACT] saved, alerts paused`. **On by default**; set Railway variable `CONTACT_ALERTS_PAUSED=0` to turn alerts back on.
+
 ## Pending / To-Do
 
 - **DMARC record:** Add TXT record `_dmarc.qbixcentre.com` → `v=DMARC1; p=none; rua=mailto:info@qbixcentre.com` in GoDaddy DNS (improves email deliverability).
