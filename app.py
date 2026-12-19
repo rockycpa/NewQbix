@@ -1647,6 +1647,10 @@ def memberships():
                            mbr_heading  = pc.get('mbr-cs-heading') or 'Memberships',
                            mbr_body     = pc.get('mbr-cs-body') or '')
 
+# While on, contact form messages are still saved for the dashboard, but no
+# text/email alert goes to the admin and no auto-reply goes out. On unless the
+# Railway variable CONTACT_ALERTS_PAUSED is set to 0.
+CONTACT_ALERTS_PAUSED = os.environ.get('CONTACT_ALERTS_PAUSED', '1').strip() != '0'
 CONTACT_FORM_SALT = 'contact-form'
 CONTACT_FORM_MIN_SECONDS = 3
 CONTACT_FORM_MAX_AGE = 7 * 24 * 3600  # a tab left open up to a week still works
@@ -1755,6 +1759,12 @@ def contact_submit():
     }
     data['contact_messages'].insert(0, msg_entry)
     save_data(data)
+
+    if CONTACT_ALERTS_PAUSED:
+        # Message is saved for the dashboard; no text or email alert to admin.
+        print(f'[CONTACT] saved, alerts paused: name={name!r} ip={_client_ip()}', flush=True)
+        flash('Thank you! We will be in touch shortly.', 'success')
+        return redirect(url_for('contact'))
 
     # SMS notification to admin
     sms_text = f'New Qbix website message from {name}: {message[:100]}'
